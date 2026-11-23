@@ -1,0 +1,359 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CS437 Lab 4 telemetry archive, Greengrass host, and SageMaker notebook.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+Parameters:
+  LabId:
+    Type: String
+    Default: aalba9
+    AllowedPattern: '[a-z][a-z0-9]{1,14}'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+  AmiId:
+    Type: AWS::EC2::Image::Id
+  EnableNotebook:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+Conditions:
+  CreateNotebook: !Equals [!Ref EnableNotebook, 'true']
+Resources:
+  Archive:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Archive course telemetry, Athena results, and runnable lab artifacts.
+        must: [Private encrypted bucket, Prefixes for artifacts and Athena results stay outside crawler target]
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration: {NoncurrentDays: 7}
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+  ArchiveTls:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Archive
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt Archive.Arn, !Sub '${Archive.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-firehose'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: firehose.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition: {StringEquals: {'sts:ExternalId': !Ref 'AWS::AccountId'}}
+      Policies:
+        - PolicyName: ArchiveDelivery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:ListBucket, s3:ListBucketMultipartUploads]
+                Resource: !GetAtt Archive.Arn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:AbortMultipartUpload]
+                Resource: [!Sub '${Archive.Arn}/telemetry/*', !Sub '${Archive.Arn}/errors/*']
+  Firehose:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Buffer Greengrass component records for the analytics checkpoint.
+        must: [DirectPut, Deliver newline-delimited JSON under telemetry/]
+    Properties:
+      DeliveryStreamName: !Sub '${AWS::StackName}-telemetry'
+      DeliveryStreamType: DirectPut
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt Archive.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+        Prefix: 'telemetry/'
+        ErrorOutputPrefix: 'errors/!{firehose:error-output-type}/'
+        BufferingHints: {IntervalInSeconds: 60, SizeInMBs: 1}
+        CompressionFormat: UNCOMPRESSED
+        ProcessingConfiguration:
+          Enabled: true
+          Processors:
+            - Type: AppendDelimiterToRecord
+              Parameters:
+                - {ParameterName: Delimiter, ParameterValue: "\\n"}
+  Catalog:
+    Type: AWS::Glue::Database
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      CatalogId: !Ref 'AWS::AccountId'
+      DatabaseInput:
+        Name: !Sub '${LabId}_lab4'
+  CrawlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-crawler'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: glue.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSGlueServiceRole'
+      Policies:
+        - PolicyName: TelemetryRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:ListBucket]
+                Resource: !GetAtt Archive.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${Archive.Arn}/telemetry/*'
+  Crawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub '${AWS::StackName}-telemetry'
+      Role: !GetAtt CrawlerRole.Arn
+      DatabaseName: !Ref Catalog
+      Targets:
+        S3Targets:
+          - Path: !Sub 's3://${Archive}/telemetry/'
+      Configuration: '{"Version":1.0,"Grouping":{"TableGroupingPolicy":"CombineCompatibleSchemas"}}'
+      SchemaChangePolicy: {UpdateBehavior: UPDATE_IN_DATABASE, DeleteBehavior: LOG}
+  Queries:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-queries'
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        BytesScannedCutoffPerQuery: 26214400
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${Archive}/athena/'
+          EncryptionConfiguration: {EncryptionOption: SSE_S3}
+        PublishCloudWatchMetricsEnabled: false
+  CoreHostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-host'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: BootstrapArtifacts
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${Archive.Arn}/artifacts/*'
+  CoreProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref CoreHostRole]
+  CoreSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lab Greengrass core uses SSM and loopback MQTT
+      VpcId: !Ref VpcId
+      Tags: [{Key: Name, Value: !Sub '${AWS::StackName}-core'}]
+  CoreHost:
+    Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Run the Greengrass core and emulator together for the local MQTT checkpoint.
+        must: [No inbound rules, Encrypted root volume, Standard CPU credits, Stop on shutdown]
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: t3.small
+      IamInstanceProfile: !Ref CoreProfile
+      CreditSpecification: {CPUCredits: standard}
+      InstanceInitiatedShutdownBehavior: stop
+      MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref SubnetId
+          GroupSet: [!Ref CoreSecurityGroup]
+          AssociatePublicIpAddress: true
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 10, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          systemctl enable --now amazon-ssm-agent
+          shutdown -h +180 "Lab 4 initial setup window ended"
+      Tags: [{Key: Name, Value: !Sub '${AWS::StackName}-core'}]
+  TokenRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-core-token'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: credentials.iot.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ComponentArtifactsAndFirehose
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt Archive.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${Archive.Arn}/artifacts/*'
+              - Effect: Allow
+                Action: firehose:PutRecord
+                Resource: !GetAtt Firehose.Arn
+  GreengrassServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-greengrass'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: greengrass.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:greengrass:${AWS::Region}:${AWS::AccountId}:*'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSGreengrassResourceAccessRolePolicy'
+  AckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-iot-rule'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: iot.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}
+              ArnEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:rule/${LabId}_lab4_ack'
+      Policies:
+        - PolicyName: ReplyToVehicle
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: iot:Publish
+                Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/${LabId}/lab4/*/ack'
+  AckRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: !Sub '${LabId}_lab4_ack'
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: !Sub "SELECT topic(3) AS device_id, run_id, sequence FROM '${LabId}/lab4/+/telemetry'"
+        RuleDisabled: false
+        Actions:
+          - Republish:
+              RoleArn: !GetAtt AckRole.Arn
+              Topic: !Sub '${LabId}/lab4/${!topic(3)}/ack'
+              Qos: 1
+  NotebookRole:
+    Type: AWS::IAM::Role
+    Condition: CreateNotebook
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-notebook'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sagemaker.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}
+      Policies:
+        - PolicyName: LabQueriesAndArtifacts
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [athena:StartQueryExecution, athena:StopQueryExecution, athena:GetQueryExecution, athena:GetQueryResults, athena:GetWorkGroup]
+                Resource: !Sub 'arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${Queries}'
+              - Effect: Allow
+                Action: [glue:GetDatabase, glue:GetTable, glue:GetPartitions, glue:GetPartition, glue:GetTables, glue:BatchGetPartition]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${Catalog}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${Catalog}/*'
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation, s3:ListBucketMultipartUploads]
+                Resource: !GetAtt Archive.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${Archive.Arn}/telemetry/*'
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:AbortMultipartUpload]
+                Resource: !Sub '${Archive.Arn}/athena/*'
+  Notebook:
+    Type: AWS::SageMaker::NotebookInstance
+    Condition: CreateNotebook
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Host the required Jupyter visualizations.
+        must: [Load the lab file after provisioning, Stop outside demo sessions]
+    Properties:
+      NotebookInstanceName: !Sub '${AWS::StackName}-notebook'
+      InstanceType: ml.t3.medium
+      PlatformIdentifier: notebook-al2023-v1
+      RoleArn: !GetAtt NotebookRole.Arn
+      VolumeSizeInGB: 5
+      RootAccess: Disabled
+Outputs:
+  Bucket:
+    Value: !Ref Archive
+  InstanceId:
+    Value: !Ref CoreHost
+  FirehoseStream:
+    Value: !Ref Firehose
+  Database:
+    Value: !Ref Catalog
+  CrawlerName:
+    Value: !Ref Crawler
+  WorkGroup:
+    Value: !Ref Queries
+  TokenRoleArn:
+    Value: !GetAtt TokenRole.Arn
+  GreengrassServiceRoleArn:
+    Value: !GetAtt GreengrassServiceRole.Arn
+  NotebookName:
+    Condition: CreateNotebook
+    Value: !GetAtt Notebook.NotebookInstanceName
