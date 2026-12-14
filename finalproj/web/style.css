@@ -1,0 +1,25 @@
+body { max-width: 54rem; margin: 2rem auto; padding: 0 3%; font: 1rem/1.5 "Segoe UI", system-ui, sans-serif; color: #212121; }
+header, main > div { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+h1, h2 { margin: 0 auto 0 0; font-size: 1.7rem; }
+h2 { font-size: 1.15rem; }
+small, details { color: #505967; font-size: .9rem; }
+table { width: 100%; border-collapse: collapse; margin-top: 1rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; border: 1px solid #c6cbd4; padding: .55rem .9rem; }
+th:first-child { text-align: left; }
+th small { font-weight: normal; }
+thead { background: #f1f4fa; }
+p { margin: .8rem 0 2rem; }
+#source { white-space: nowrap; margin-left: .4rem; }
+strong { color: #a32c12; }
+select { padding: .3rem; font: inherit; }
+a, summary { color: #174f98; cursor: pointer; }
+figure { margin: 1rem 0; }
+svg { vertical-align: middle; }
+text { fill: #505967; font-size: 13px; }
+details { border-top: 1px solid #c6cbd4; padding-top: .75rem; white-space: pre-line; }
+@media (max-width: 32rem) {
+  body { margin-top: 1rem; font-size: .875rem; }
+  th, td { padding: .5rem .2rem; }
+  th small { display: block; font-size: .8rem; }
+  h2 { width: 100%; }
+}

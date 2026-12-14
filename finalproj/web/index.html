@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Climate Mesh</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+<header><h1>Climate Mesh</h1><small id="connection" role="status">Connecting…</small></header>
+<main>
+  <table aria-label="Current readings">
+    <thead><tr><th>Sensor</th><th>Temperature</th><th>Humidity</th><th>Measured</th></tr></thead>
+    <tbody id="nodes"></tbody>
+  </table>
+  <p><span id="trend"></span> <small id="source"></small></p>
+  <div><h2>Last 24 hours</h2>
+    <select id="metric" aria-label="Chart metric">
+      <option value="temperature_c">Temperature (°C)</option>
+      <option value="humidity_pct">Humidity (%)</option>
+    </select>
+    <a href="/api/history.csv" download>Export CSV</a>
+  </div>
+  <figure id="chart">Loading history…</figure>
+  <details><summary>Network details</summary><p id="health"></p></details>
+</main>
+</html>
